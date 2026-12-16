@@ -6,7 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const want_safety = builtin.mode == .Debug;
+const want_safety = builtin.mode == .debug;
 
 pub const Matcher = struct {
     search_state: SearchState = .init,

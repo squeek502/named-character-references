@@ -17,7 +17,7 @@ The current implementation is an evolution of what's described in that article.
 
 ## Usage
 
-Currently targets the latest Zig release (0.14.1).
+Currently targets the latest Zig release (0.17.1).
 
 Add the package to your `build.zig.zon`, e.g.:
 

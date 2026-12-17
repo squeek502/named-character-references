@@ -20,7 +20,7 @@ jobs:
 
       - name: Install qemu
         if: ${{ matrix.os == 'ubuntu-latest' }}
-        run: sudo apt-get update && sudo apt-get install -y qemu-user-static
+        run: sudo apt-get update && sudo apt-get install -y qemu-user
 
       - name: Download test file
         run: curl https://raw.githubusercontent.com/html5lib/html5lib-tests/refs/heads/master/tokenizer/namedEntities.test -o namedEntities.test

@@ -41,7 +41,7 @@ fn parse(input: []const u8, output_buf: []u8) !ParseResult {
 test "namedEntities.test" {
     const allocator = std.testing.allocator;
 
-    const test_json_contents = std.fs.cwd().readFileAlloc(allocator, "namedEntities.test", std.math.maxInt(usize)) catch |err| switch (err) {
+    const test_json_contents = std.Io.Dir.cwd().readFileAlloc(std.testing.io, "namedEntities.test", allocator, .unlimited) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => |e| return e,
     };

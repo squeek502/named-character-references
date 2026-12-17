@@ -11,7 +11,7 @@ const DafsaBuilder = struct {
     root: *Node,
     arena: std.heap.ArenaAllocator.State,
     allocator: Allocator,
-    unchecked_nodes: std.ArrayListUnmanaged(UncheckedNode),
+    unchecked_nodes: std.ArrayList(UncheckedNode),
     minimized_nodes: std.HashMapUnmanaged(*Node, *Node, Node.DuplicateContext, std.hash_map.default_max_load_percentage),
     previous_word_buf: [64]u8 = undefined,
     previous_word: []u8 = &[_]u8{},
@@ -32,8 +32,8 @@ const DafsaBuilder = struct {
             .root = root,
             .allocator = allocator,
             .arena = arena.state,
-            .unchecked_nodes = .{},
-            .minimized_nodes = .{},
+            .unchecked_nodes = .empty,
+            .minimized_nodes = .empty,
         };
     }
 
@@ -45,7 +45,7 @@ const DafsaBuilder = struct {
     }
 
     const Node = struct {
-        children: [256]?*Node = [_]?*Node{null} ** 256,
+        children: [256]?*Node = @splat(null),
         is_terminal: bool = false,
         number: u12 = 0,
 
@@ -191,30 +191,30 @@ const DafsaBuilder = struct {
     }
 
     fn writeDafsa(self: *const DafsaBuilder, writer: anytype, child_indexes: *std.AutoHashMap(*Node, u12)) !void {
-        try writer.writeAll("pub const dafsa = [_]Node {\n");
+        try writer.writeAll("pub const dafsa = [_]Node{\n");
 
         // write root
         try writer.writeAll("    .{ .char = 0, .end_of_word = false, .number = 0, .child_index = 0, .children_len = 0 },\n");
 
-        var queue = std.fifo.LinearFifo(*Node, .Dynamic).init(self.allocator);
-        defer queue.deinit();
+        var queue: std.Deque(*Node) = .empty;
+        defer queue.deinit(self.allocator);
 
         try child_indexes.ensureTotalCapacity(@intCast(self.edgeCount()));
 
         var first_available_index: u12 = 1;
-        first_available_index = try queueDafsaChildren(self.root, &queue, child_indexes, first_available_index);
+        first_available_index = try queueDafsaChildren(self.root, self.allocator, &queue, child_indexes, first_available_index);
 
         // reset since the first layer doesn't use indexes
         child_indexes.clearRetainingCapacity();
         first_available_index = 1;
-        const second_layer_length = queue.count;
+        const second_layer_length = queue.len;
         for (0..second_layer_length) |_| {
-            const node = queue.readItem().?;
-            first_available_index = try queueDafsaChildren(node, &queue, child_indexes, first_available_index);
+            const node = queue.popFront().?;
+            first_available_index = try queueDafsaChildren(node, self.allocator, &queue, child_indexes, first_available_index);
         }
 
-        while (queue.readItem()) |node| {
-            first_available_index = try writeDafsaChildren(node, writer, &queue, child_indexes, first_available_index);
+        while (queue.popFront()) |node| {
+            first_available_index = try writeDafsaChildren(node, writer, self.allocator, &queue, child_indexes, first_available_index);
         }
 
         try writer.writeAll("};\n");
@@ -222,7 +222,8 @@ const DafsaBuilder = struct {
 
     fn queueDafsaChildren(
         node: *Node,
-        queue: *std.fifo.LinearFifo(*Node, .Dynamic),
+        allocator: Allocator,
+        queue: *std.Deque(*Node),
         child_indexes: *std.AutoHashMap(*Node, u12),
         first_available_index: u12,
     ) !u12 {
@@ -235,7 +236,7 @@ const DafsaBuilder = struct {
                     child_indexes.putAssumeCapacityNoClobber(child, cur_available_index);
                     cur_available_index += child_num_children;
                 }
-                try queue.writeItem(child);
+                try queue.pushBack(allocator, child);
             }
         }
         return cur_available_index;
@@ -244,7 +245,8 @@ const DafsaBuilder = struct {
     fn writeDafsaChildren(
         node: *Node,
         writer: anytype,
-        queue: *std.fifo.LinearFifo(*Node, .Dynamic),
+        allocator: Allocator,
+        queue: *std.Deque(*Node),
         child_indexes: *std.AutoHashMap(*Node, u12),
         first_available_index: u12,
     ) !u12 {
@@ -261,7 +263,7 @@ const DafsaBuilder = struct {
                     child_indexes.putAssumeCapacityNoClobber(child, cur_available_index);
                     cur_available_index += child_num_children;
                 }
-                try queue.writeItem(child);
+                try queue.pushBack(allocator, child);
             }
 
             const number = unique_index_tally;
@@ -292,12 +294,26 @@ fn getAsciiAlphabeticBitMask(node: *DafsaBuilder.Node) u52 {
     return mask;
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer std.debug.assert(gpa.deinit() == .ok);
-    const allocator = gpa.allocator();
+const FmtEscapes = struct {
+    bytes: []const u8,
+    pub fn format(ctx: @This(), w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (ctx.bytes) |byte| switch (byte) {
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            '\\' => try w.writeAll("\\\\"),
+            '"' => try w.writeAll("\\\""),
+            ' ', '!', '#'...'\'', '('...'[', ']'...'~' => try w.writeByte(byte),
+            else => try w.print("\\x{x:0>2}", .{byte}),
+        };
+    }
+};
 
-    const json_contents = try std.fs.cwd().readFileAlloc(allocator, "entities.json", std.math.maxInt(usize));
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+
+    const json_contents = try std.Io.Dir.cwd().readFileAlloc(io, "entities.json", allocator, .unlimited);
     defer allocator.free(json_contents);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_contents, .{});
@@ -328,9 +344,10 @@ pub fn main() !void {
         }
     }
 
-    const out_writer = std.io.getStdOut().writer();
-    var buffered_out = std.io.bufferedWriter(out_writer);
-    const writer = buffered_out.writer();
+    const stdout_file = std.Io.File.stdout();
+    var stdout_buf: [1024]u8 = undefined;
+    var out_writer = stdout_file.writer(io, &stdout_buf);
+    const writer = &out_writer.interface;
 
     {
         const num_codepoints = parsed.value.object.count();
@@ -354,7 +371,7 @@ pub fn main() !void {
         }
 
         try writer.writeAll("pub const codepoints_lookup = struct {\n");
-        try writer.print("    const bytes = \"{}\";\n", .{std.zig.fmtEscapes(packed_bytes)});
+        try writer.print("    const bytes = \"{f}\";\n", .{FmtEscapes{ .bytes = packed_bytes }});
         try writer.writeAll(
             \\
             \\    pub fn get(index: u16) Codepoints {
@@ -371,7 +388,7 @@ pub fn main() !void {
         const num_children = builder.root.numDirectChildren();
         std.debug.assert(num_children == 52);
 
-        try writer.writeAll("pub const first_layer = [_]FirstLayerNode {\n");
+        try writer.writeAll("pub const first_layer = [_]FirstLayerNode{\n");
         var unique_index_tally: u12 = 0;
         for (0..128) |c_usize| {
             const c: u8 = @intCast(c_usize);
@@ -384,7 +401,7 @@ pub fn main() !void {
         try writer.writeAll("};\n\n");
 
         var second_layer_offset: usize = 0;
-        try writer.writeAll("pub const first_to_second_layer = [_]FirstToSecondLink {\n");
+        try writer.writeAll("pub const first_to_second_layer = [_]FirstToSecondLink{\n");
         for (0..128) |c_usize| {
             const c: u7 = @intCast(c_usize);
             const child = builder.root.children[c] orelse continue;
@@ -401,10 +418,10 @@ pub fn main() !void {
         var child_indexes = std.AutoHashMap(*DafsaBuilder.Node, u12).init(allocator);
         defer child_indexes.deinit();
 
-        var dafsa_buf = std.ArrayList(u8).init(allocator);
+        var dafsa_buf: std.Io.Writer.Allocating = .init(allocator);
         defer dafsa_buf.deinit();
 
-        try builder.writeDafsa(dafsa_buf.writer(), &child_indexes);
+        try builder.writeDafsa(&dafsa_buf.writer, &child_indexes);
 
         const SecondLayerNode = packed struct(u24) {
             number: u8,
@@ -414,8 +431,8 @@ pub fn main() !void {
         };
 
         // Second layer accel table
-        var second_layer = std.ArrayList(SecondLayerNode).init(allocator);
-        defer second_layer.deinit();
+        var second_layer: std.ArrayList(SecondLayerNode) = .empty;
+        defer second_layer.deinit(allocator);
 
         for (0..128) |c_usize| {
             const c: u8 = @intCast(c_usize);
@@ -429,7 +446,7 @@ pub fn main() !void {
                 const second_layer_node = first_layer_node.children[child_c] orelse continue;
                 const child_num_children = second_layer_node.numDirectChildren();
                 const first_child_index = child_indexes.get(second_layer_node) orelse 0;
-                try second_layer.append(.{
+                try second_layer.append(allocator, .{
                     .number = unique_index_tally,
                     .child_index = @intCast(first_child_index),
                     .children_len = @intCast(child_num_children),
@@ -452,7 +469,7 @@ pub fn main() !void {
 
             try writer.writeAll("/// Bitpacked to save 630 bytes (each element uses 3 bytes instead of 4)\n");
             try writer.writeAll("pub const second_layer = struct {\n");
-            try writer.print("    const bytes = \"{}\";\n", .{std.zig.fmtEscapes(packed_bytes)});
+            try writer.print("    const bytes = \"{f}\";\n", .{FmtEscapes{ .bytes = packed_bytes }});
             try writer.writeAll(
                 \\
                 \\    pub fn get(index: u16) SecondLayerNode {
@@ -464,9 +481,9 @@ pub fn main() !void {
             try writer.writeAll("};\n\n");
         }
 
-        try writer.writeAll(dafsa_buf.items);
+        try writer.writeAll(dafsa_buf.written());
     }
-    try buffered_out.flush();
+    try writer.flush();
 }
 
 const Codepoints = packed struct(u21) {
